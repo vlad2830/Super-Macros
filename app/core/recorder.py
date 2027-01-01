@@ -7,7 +7,7 @@ from threading import Lock, Thread
 from time import perf_counter, perf_counter_ns
 from uuid import uuid4
 
-from .events import Event
+from .events import Event, LONG_MAX, LONG_MIN, PlaybackOptions
 from .hotkeys import MOD_CODES
 
 
@@ -17,6 +17,7 @@ class Recorder:
         self.lock = Lock()
         self.active = False
         self.keyboard = self.mouse = self.moves = True
+        self.raw_mouse = False
         self.exclusions = frozenset()
         self.start_ns = self.count = 0
         self.minimum_ns = self.last_move = 0
@@ -26,6 +27,7 @@ class Recorder:
         self.used_modifiers = set()
         self.failure = ""
         self.point = None
+        self.pending_move = None
 
     def start(self, directory, settings, coordinates=None):
         with self.lock:
@@ -39,20 +41,27 @@ class Recorder:
                 for name in settings["exclusions"].split(";") if name.strip()
             )
             self.minimum_ns = settings["mouse_interval"] * 1_000_000
+            options = coordinates.options if coordinates else None
+            self.raw_mouse = settings.get("raw_mouse", False) and (self.mouse or self.moves)
+            if self.raw_mouse:
+                options = options or PlaybackOptions(**settings.get("playback", {}))
+                options = replace(options, relative=False, advanced=replace(options.advanced, mode="global"))
             directory.mkdir(parents=True, exist_ok=True)
             self.path = directory / f"{uuid4().hex}.jsonl"
             journal = self.path.open("x", encoding="utf-8")
             self.queue = SimpleQueue()
-            if coordinates:
-                self.queue.put({"playback": asdict(coordinates.options)})
+            if options:
+                self.queue.put({"playback": asdict(options)})
             self.failure = ""
             self.point = None
+            self.pending_move = None
             self.coordinates = coordinates
             self.held.clear()
             self.used_modifiers.clear()
             self.control_keys.clear()
             self.start_ns = perf_counter_ns()
             self.last_move = -self.minimum_ns
+            self.move_kind = None
             self.count = 0
             self.thread = Thread(target=self._write, args=(journal,), name="Recording journal", daemon=True)
             self.thread.start()
@@ -106,13 +115,25 @@ class Recorder:
                 self._end_holds(t)
                 return
             if not key:
+                positioned = kind != "move_relative" and not data.get("at_cursor")
                 if self.coordinates:
                     point = self.coordinates(data["x"], data["y"])
                     if point is None:
                         self._end_holds(t)
                         return
                     data["x"], data["y"] = point
-                self.point = data["x"], data["y"]
+                if positioned:
+                    self.point = data["x"], data["y"]
+                else:
+                    del data["x"], data["y"]
+            if kind in ("move", "move_relative") and kind != self.move_kind:
+                self._flush_move()
+                self.move_kind = kind
+                self.last_move = t - self.minimum_ns
+            if kind == "move_relative":
+                self._capture_delta(t, data["dx"], data["dy"])
+                return
+            self._flush_move()
             identity = ("key" if key else "button", code, data.get("scan", 0), data.get("extended", False))
             if kind == "move":
                 if t - self.last_move < self.minimum_ns:
@@ -122,9 +143,7 @@ class Recorder:
                 kind == "move" and any(event.kind == "button_down" for event in self.held.values())
             ):
                 if not key or code not in MOD_CODES:
-                    self.used_modifiers.update(
-                        event for event in self.held.values() if event.kind == "key_down" and event.code in MOD_CODES
-                    )
+                    self._use_modifiers()
             if kind.endswith("_up"):
                 prior = self.held.pop(identity, None)
                 if prior is None:
@@ -135,10 +154,38 @@ class Recorder:
                 self.held.setdefault(identity, event)
             self._append(event)
 
+    def _capture_delta(self, timestamp, dx, dy):
+        if self.pending_move:
+            _, old_x, old_y = self.pending_move
+            if LONG_MIN <= old_x + dx <= LONG_MAX and LONG_MIN <= old_y + dy <= LONG_MAX:
+                dx, dy = old_x + dx, old_y + dy
+            else:
+                self._flush_move()
+        self.pending_move = timestamp, dx, dy
+        if timestamp - self.last_move >= self.minimum_ns:
+            self._flush_move()
+
+    def _flush_move(self):
+        if self.pending_move is None:
+            return
+        timestamp, dx, dy = self.pending_move
+        self.pending_move = None
+        if dx or dy:
+            self.last_move = timestamp
+            if any(event.kind == "button_down" for event in self.held.values()):
+                self._use_modifiers()
+            self._append(Event(timestamp, "move_relative", dx=dx, dy=dy))
+
+    def _use_modifiers(self):
+        self.used_modifiers.update(
+            event for event in self.held.values() if event.kind == "key_down" and event.code in MOD_CODES
+        )
+
     def control(self, now, modifiers):
         with self.lock:
             if not self.active:
                 return
+            self._flush_move()
             self.control_keys.update(modifiers)
             for identity, event in tuple(self.held.items()):
                 if event.kind != "key_down" or event.code not in modifiers:
@@ -152,12 +199,16 @@ class Recorder:
                     self.count -= 1
 
     def _end_holds(self, timestamp):
+        self._flush_move()
         for event in reversed(tuple(self.held.values())):
             kind = "key_up" if event.kind == "key_down" else "button_up"
-            if kind == "button_up" and self.point is not None:
-                self._append(replace(event, t_ns=timestamp, kind=kind, x=self.point[0], y=self.point[1]))
-            else:
-                self._append(replace(event, t_ns=timestamp, kind=kind))
+            release = replace(event, t_ns=timestamp, kind=kind)
+            if kind == "button_up":
+                if self.raw_mouse:
+                    release = replace(release, x=0, y=0, at_cursor=True)
+                elif self.point is not None:
+                    release = replace(release, x=self.point[0], y=self.point[1])
+            self._append(release)
         self.held.clear()
         self.used_modifiers.clear()
 
@@ -196,8 +247,6 @@ def read_journal(path: Path):
 
 
 def recorded_options(path):
-    from .events import PlaybackOptions
-
     with path.open(encoding="utf-8") as journal:
         line = journal.readline()
     if not line.endswith("\n"):

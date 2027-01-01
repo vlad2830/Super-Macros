@@ -6,9 +6,12 @@ from .advanced import AdvancedOptions
 
 NS = 1_000_000_000
 KEY_KINDS = ("key_down", "key_up")
-MOUSE_KINDS = ("move", "button_down", "button_up", "wheel")
+CLICK_SCROLL_KINDS = ("button_down", "button_up", "wheel")
+POSITIONED_MOUSE_KINDS = ("move",) + CLICK_SCROLL_KINDS
+MOUSE_KINDS = POSITIONED_MOUSE_KINDS + ("move_relative",)
 ACTION_KINDS = ("text", "invoke", "toggle", "select")
 KINDS = KEY_KINDS + MOUSE_KINDS + ACTION_KINDS
+LONG_MIN, LONG_MAX = -(2**31), 2**31 - 1
 BUTTON_NAMES = {1: "Left", 2: "Right", 3: "Middle", 4: "X1", 5: "X2"}
 KEY_NAMES = {
     8: "Backspace", 9: "Tab", 13: "Enter", 19: "Pause", 20: "Caps Lock",
@@ -35,14 +38,18 @@ class Event:
     dx: int = 0
     dy: int = 0
     text: str = ""
+    at_cursor: bool = False
 
     def __post_init__(self):
         if self.kind not in KINDS or type(self.extended) is not bool:
             raise ValueError("Invalid event type or extended flag")
+        if type(self.at_cursor) is not bool or (self.at_cursor and self.kind not in CLICK_SCROLL_KINDS):
+            raise ValueError("Only mouse buttons and wheels can use the current cursor position")
+        delta_low, delta_high = (LONG_MIN, LONG_MAX) if self.kind == "move_relative" else (-32768, 32767)
         for name, low, high in (
             ("t_ns", 0, 2**63 - 1), ("code", 0, 255), ("scan", 0, 65535),
-            ("x", -(2**31), 2**31 - 1), ("y", -(2**31), 2**31 - 1),
-            ("dx", -32768, 32767), ("dy", -32768, 32767),
+            ("x", LONG_MIN, LONG_MAX), ("y", LONG_MIN, LONG_MAX),
+            ("dx", delta_low, delta_high), ("dy", delta_low, delta_high),
         ):
             value = getattr(self, name)
             if type(value) is not int or not low <= value <= high:
@@ -53,10 +60,16 @@ class Event:
             raise ValueError("Invalid mouse button")
         if self.kind == "wheel" and not (self.dx or self.dy):
             raise ValueError("A wheel event requires a nonzero delta")
+        if self.kind == "move_relative" and not (self.dx or self.dy):
+            raise ValueError("A relative move requires a nonzero delta")
         if not isinstance(self.text, str) or len(self.text) > 1024 or "\x00" in self.text:
             raise ValueError("Invalid text event (maximum 1024 characters)")
         if self.kind != "text" and self.text:
             raise ValueError("Only text events carry text")
+
+    @property
+    def has_position(self):
+        return self.kind in POSITIONED_MOUSE_KINDS and not self.at_cursor
 
     @property
     def name(self):
@@ -66,10 +79,13 @@ class Event:
             return KEY_NAMES.get(self.code, f"VK 0x{self.code:02X}")
         if self.kind.startswith("button"):
             return BUTTON_NAMES[self.code]
-        return f"{self.dx:+d}, {self.dy:+d}" if self.kind == "wheel" else ""
+        return f"{self.dx:+d}, {self.dy:+d}" if self.kind in ("wheel", "move_relative") else ""
 
     def to_dict(self):
-        return asdict(self)
+        values = asdict(self)
+        if not self.at_cursor:
+            del values["at_cursor"]
+        return values
 
     @classmethod
     def field_names(cls):

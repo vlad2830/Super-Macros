@@ -2,7 +2,6 @@ from dataclasses import dataclass, replace
 from threading import Condition, Thread
 from time import perf_counter_ns
 
-from .events import MOUSE_KINDS
 from .timing import scaled_offsets, total_ns
 
 
@@ -144,7 +143,7 @@ class Player:
                 self.start_ns = self.paused_at if self.paused_at is not None else perf_counter_ns()
                 self.pause_ns = 0
                 self.duration = total_ns(duration, options)
-            first_mouse = next((event for event in events if event.kind in MOUSE_KINDS), None)
+            first_mouse = next((event for event in events if event.has_position), None)
             lead = options.lead_ms * 1_000_000
             gap = options.gap_ms * 1_000_000
             period = duration + gap
@@ -162,7 +161,7 @@ class Player:
                     x, y = self.device.cursor()
                     offset_x, offset_y = x - first_mouse.x, y - first_mouse.y
                 for event, offset in zip(events, offsets):
-                    if event.kind in MOUSE_KINDS and (offset_x or offset_y):
+                    if event.has_position and (offset_x or offset_y):
                         event = replace(
                             event, x=min(2**31 - 1, max(-(2**31), event.x + offset_x)),
                             y=min(2**31 - 1, max(-(2**31), event.y + offset_y)),

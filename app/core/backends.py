@@ -4,7 +4,7 @@ from ctypes import wintypes as W
 from time import monotonic, perf_counter_ns
 
 from . import automation
-from .events import ACTION_KINDS, KEY_KINDS, MOUSE_KINDS
+from .events import ACTION_KINDS, KEY_KINDS
 from .targets import (
     TargetUnavailable, activate_window, ancestor, child_at, deliver, foreground, geometry, get_class_info,
     managed_focus, minimized, point_call, resolve, restored_geometry, show_window, to_client, to_screen,
@@ -180,7 +180,7 @@ class GlobalBackend(TargetBackend):
             return False
         if position and self.target and foreground() != self.target.window.hwnd:
             raise TargetUnavailable("Global Input requires the selected window to be in the foreground")
-        if self.target and event.kind in MOUSE_KINDS and position and self.options.coordinates in ("client", "scaled"):
+        if self.target and event.has_position and position and self.options.coordinates in ("client", "scaled"):
             x, y = self.screen_point(self.client_point(event))
             event = replace(event, x=x, y=y)
         self.win.send(event, position=position)
@@ -199,6 +199,8 @@ class BackgroundBackend(TargetBackend):
         self.point = (0, 0)
 
     def prepare(self, events):
+        if any(event.kind == "move_relative" or event.at_cursor for event in events):
+            raise ValueError("Relative mouse motion and unpositioned clicks or scrolls require Global Input")
         if any(event.kind in ACTION_KINDS and event.kind != "text" for event in events):
             raise ValueError("Use UI Automation for Invoke, Toggle and Select events")
         if self.options.coordinates == "cursor":
@@ -357,6 +359,8 @@ class AutomationBackend(TargetBackend):
     root = selected = client = module = None
 
     def prepare(self, events):
+        if any(event.kind == "move_relative" or event.at_cursor for event in events):
+            raise ValueError("Relative mouse motion and unpositioned clicks or scrolls require Global Input")
         actionable = {"invoke", "toggle", "select", "text", "button_up"}
         if not any(event.kind in actionable for event in events):
             raise ValueError("UI Automation requires semantic actions or left clicks")

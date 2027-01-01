@@ -8,7 +8,7 @@ from app.storage.transfer import atomic_write
 
 DEFAULT = {
     "theme": "dark", "accent": "#8d7aff", "language": "ru", "keyboard": True, "mouse": True,
-    "moves": True, "mouse_interval": 0, "exclusions": "", "hotkeys": DEFAULTS,
+    "moves": True, "raw_mouse": False, "mouse_interval": 0, "exclusions": "", "hotkeys": DEFAULTS,
     "tray": True, "notifications": True, "overlay": True, "backups": True,
     "data": "", "privacy_seen": False,
     "playback": {"speed": 1.0, "repeats": 1, "lead_ms": 800, "gap_ms": 250, "relative": False},

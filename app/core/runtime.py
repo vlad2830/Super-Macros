@@ -36,7 +36,22 @@ class Runtime(QObject):
     def start_recording(self, directory, settings, coordinates=None):
         if self.tasks.busy():
             raise RuntimeError("Playback is active")
-        self.recorder.start(directory, settings, coordinates)
+        if self.recorder.thread:
+            raise RuntimeError("Recording already active")
+        raw_mouse = settings.get("raw_mouse", False) and settings["moves"]
+        self.hooks.set_raw_mouse(raw_mouse)
+        try:
+            self.recorder.start(directory, settings, coordinates)
+        except Exception:
+            self.stop_recording()
+            raise
+
+    def stop_recording(self):
+        self.recorder.stop_now()
+        try:
+            self.hooks.set_raw_mouse(False)
+        except OSError as exc:
+            self.error.emit(str(exc))
 
     def play(self, events, options, macro_id=None, name="Macro"):
         if self.recorder.thread:
@@ -56,5 +71,5 @@ class Runtime(QObject):
 
     def shutdown(self):
         self.tasks.shutdown()
-        self.recorder.stop_now()
+        self.stop_recording()
         self.hooks.close()

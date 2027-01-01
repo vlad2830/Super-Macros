@@ -11,12 +11,15 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.editing import cap_pauses, move_rows, rebase
-from app.core.events import BUTTON_NAMES, Event, KEY_KINDS, KEY_NAMES, KINDS, NS, ns_text, parse_seconds, validate_sequence
+from app.core.events import (
+    BUTTON_NAMES, CLICK_SCROLL_KINDS, Event, KEY_KINDS, KEY_NAMES, KINDS, LONG_MAX, LONG_MIN, NS,
+    ns_text, parse_seconds, validate_sequence,
+)
 from . import style
 from .style import tr
 from .widgets import ALIGN, ROLE, button, dialog_buttons, select
 
-EVENT_COLORS = ("#8d7aff", "#b6a8ff", "#64a6fa", "#44c8ac", "#84e6ce", "#efab61",
+EVENT_COLORS = ("#8d7aff", "#b6a8ff", "#64a6fa", "#44c8ac", "#84e6ce", "#efab61", "#559be6",
                 "#f277a3", "#f67bbc", "#ffa5b4", "#d0a6ff")
 
 
@@ -25,6 +28,7 @@ def kind_name(kind):
         "key_down": ("Key down", "Нажатие клавиши"), "key_up": ("Key up", "Отпускание клавиши"),
         "move": ("Cursor move", "Курсор"), "button_down": ("Button down", "Нажатие кнопки"),
         "button_up": ("Button up", "Отпускание кнопки"), "wheel": ("Wheel", "Колесо"),
+        "move_relative": ("Relative mouse move", "Смещение мыши"),
         "text": ("Text", "Текст"), "invoke": ("Invoke", "Вызов"), "toggle": ("Toggle", "Переключение"),
         "select": ("Select", "Выбор"),
     }
@@ -67,7 +71,9 @@ class EventModel(QAbstractTableModel):
             if column == 2:
                 return event.name
             if column == 3:
-                return f"{event.x}, {event.y}" if event.kind in ("move", "button_down", "button_up", "wheel") else ""
+                if event.at_cursor:
+                    return tr("At current cursor", "У текущего курсора")
+                return f"{event.x}, {event.y}" if event.has_position else ""
             previous = self.events[row - 1].t_ns if column == 5 and row else 0
             return ns_text(event.t_ns - previous)
         if role == ROLE.TextAlignmentRole and column in (0, 4, 5):
@@ -211,12 +217,15 @@ class EventDialog(QDialog):
         for code, name in BUTTON_NAMES.items():
             self.mouse_button.addItem(name, code)
         select(self.mouse_button, event.code)
-        self.x, self.y = numeric(event.x, -(2**31), 2**31 - 1), numeric(event.y, -(2**31), 2**31 - 1)
-        self.dx, self.dy = numeric(event.dx, -32768, 32767), numeric(event.dy, -32768, 32767)
+        self.x, self.y = numeric(event.x, LONG_MIN, LONG_MAX), numeric(event.y, LONG_MIN, LONG_MAX)
+        self.dx, self.dy = numeric(event.dx, LONG_MIN, LONG_MAX), numeric(event.dy, LONG_MIN, LONG_MAX)
+        self.at_cursor = QCheckBox()
+        self.at_cursor.setChecked(event.at_cursor)
         for title, field in (
             (tr("Key", "Клавиша"), self.key), ("VK (0–255)", self.code),
             (tr("Scan code", "Скан-код"), self.scan), (tr("Extended", "Расширенная"), self.extended),
             (tr("Button", "Кнопка мыши"), self.mouse_button),
+            (tr("At current cursor", "У текущего курсора"), self.at_cursor),
             ("X", self.x), ("Y", self.y), ("ΔX", self.dx), ("ΔY", self.dy),
         ):
             self.form.addRow(title, field)
@@ -225,6 +234,7 @@ class EventDialog(QDialog):
         self.form.addRow(self.error)
         self.form.addRow(dialog_buttons(self))
         self.kind.currentIndexChanged.connect(self.update_rows)
+        self.at_cursor.toggled.connect(self.update_rows)
         self.update_rows()
         self.result_event = None
 
@@ -234,11 +244,15 @@ class EventDialog(QDialog):
         for field in (self.key, self.code, self.scan, self.extended):
             self.form.setRowVisible(field, keyboard)
         self.form.setRowVisible(self.mouse_button, kind.startswith("button"))
+        self.form.setRowVisible(self.at_cursor, kind in CLICK_SCROLL_KINDS)
         self.form.setRowVisible(self.text, kind == "text")
+        positioned = kind == "move" or (kind in CLICK_SCROLL_KINDS and not self.at_cursor.isChecked())
         for field in (self.x, self.y):
-            self.form.setRowVisible(field, kind in ("move", "button_down", "button_up", "wheel"))
+            self.form.setRowVisible(field, positioned)
+        delta_range = (-32768, 32767) if kind == "wheel" else (LONG_MIN, LONG_MAX)
         for field in (self.dx, self.dy):
-            self.form.setRowVisible(field, kind == "wheel")
+            field.setRange(*delta_range)
+            self.form.setRowVisible(field, kind in ("wheel", "move_relative"))
 
     def accept(self):
         try:
@@ -248,10 +262,14 @@ class EventDialog(QDialog):
                 self.result_event = Event(timestamp, kind, self.code.value(), self.scan.value(), self.extended.isChecked())
             elif kind in ("text", "invoke", "toggle", "select"):
                 self.result_event = Event(timestamp, kind, text=self.text.text() if kind == "text" else "")
+            elif kind == "move_relative":
+                self.result_event = Event(timestamp, kind, dx=self.dx.value(), dy=self.dy.value())
             else:
+                at_cursor = kind in CLICK_SCROLL_KINDS and self.at_cursor.isChecked()
                 self.result_event = Event(timestamp, kind, code=self.mouse_button.currentData() if kind.startswith("button") else 0,
-                                          x=self.x.value(), y=self.y.value(),
-                                          dx=self.dx.value() if kind == "wheel" else 0, dy=self.dy.value() if kind == "wheel" else 0)
+                                          x=0 if at_cursor else self.x.value(), y=0 if at_cursor else self.y.value(),
+                                          dx=self.dx.value() if kind == "wheel" else 0,
+                                          dy=self.dy.value() if kind == "wheel" else 0, at_cursor=at_cursor)
         except ValueError as exc:
             self.error.setText(str(exc))
             return

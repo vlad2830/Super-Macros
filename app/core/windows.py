@@ -6,7 +6,7 @@ from queue import SimpleQueue
 from threading import Event as ThreadEvent, Thread
 from time import perf_counter_ns
 
-from .events import Event, KEY_KINDS
+from .events import KEY_KINDS
 from .hotkeys import MOD_CODES
 
 user = C.WinDLL("user32", use_last_error=True)
@@ -34,6 +34,31 @@ class MOUSE(C.Structure):
                 ("time", W.DWORD), ("extra", ULONG_PTR)]
 
 
+class CursorInfo(C.Structure):
+    _fields_ = [("size", W.DWORD), ("flags", W.DWORD), ("handle", W.HANDLE), ("point", W.POINT)]
+
+    @property
+    def visible(self):
+        return bool(self.flags & 1 and self.handle)  # CURSOR_SHOWING
+
+
+class RawInputDevice(C.Structure):
+    _fields_ = [("page", W.USHORT), ("usage", W.USHORT), ("flags", W.DWORD), ("window", W.HWND)]
+
+
+class RawInputHeader(C.Structure):
+    _fields_ = [("type", W.DWORD), ("size", W.DWORD), ("device", W.HANDLE), ("param", W.WPARAM)]
+
+
+class RawMouse(C.Structure):
+    _fields_ = [("flags", W.USHORT), ("buttons", W.ULONG), ("raw_buttons", W.ULONG), ("dx", W.LONG),
+                ("dy", W.LONG), ("extra", W.ULONG)]
+
+
+class RawMouseInput(C.Structure):
+    _fields_ = [("header", RawInputHeader), ("mouse", RawMouse)]
+
+
 class MouseInput(C.Structure):
     _fields_ = [("x", W.LONG), ("y", W.LONG), ("data", W.DWORD), ("flags", W.DWORD),
                 ("time", W.DWORD), ("extra", ULONG_PTR)]
@@ -57,6 +82,13 @@ unhook = api(user, "UnhookWindowsHookEx", W.BOOL, W.HHOOK)
 next_hook = api(user, "CallNextHookEx", LRESULT, W.HHOOK, C.c_int, W.WPARAM, W.LPARAM)
 get_message = api(user, "GetMessageW", W.BOOL, C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT)
 peek_message = api(user, "PeekMessageW", W.BOOL, C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT, W.UINT)
+dispatch_message = api(user, "DispatchMessageW", LRESULT, C.POINTER(W.MSG))
+default_window = api(user, "DefWindowProcW", LRESULT, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+create_window = api(user, "CreateWindowExW", W.HWND, W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD,
+                    C.c_int, C.c_int, C.c_int, C.c_int, W.HWND, W.HMENU, W.HINSTANCE, C.c_void_p)
+destroy_window = api(user, "DestroyWindow", W.BOOL, W.HWND)
+register_raw = api(user, "RegisterRawInputDevices", W.BOOL, C.POINTER(RawInputDevice), W.UINT, W.UINT)
+get_raw = api(user, "GetRawInputData", W.UINT, W.HANDLE, W.UINT, C.c_void_p, C.POINTER(W.UINT), W.UINT)
 post_thread = api(user, "PostThreadMessageW", W.BOOL, W.DWORD, W.UINT, W.WPARAM, W.LPARAM)
 register = api(user, "RegisterHotKey", W.BOOL, W.HWND, C.c_int, W.UINT, W.UINT)
 unregister = api(user, "UnregisterHotKey", W.BOOL, W.HWND, C.c_int)
@@ -72,6 +104,7 @@ thread_id = api(kernel, "GetCurrentThreadId", W.DWORD)
 send_input = api(user, "SendInput", W.UINT, W.UINT, C.POINTER(Input), C.c_int)
 metric = api(user, "GetSystemMetrics", C.c_int, C.c_int)
 get_cursor = api(user, "GetCursorPos", W.BOOL, C.POINTER(W.POINT))
+get_cursor_info = api(user, "GetCursorInfo", W.BOOL, C.POINTER(CursorInfo))
 dpi_context = api(user, "SetProcessDpiAwarenessContext", W.BOOL, W.HANDLE)
 thread_dpi = api(user, "SetThreadDpiAwarenessContext", W.HANDLE, W.HANDLE)
 create_timer = api(kernel, "CreateWaitableTimerExW", W.HANDLE, C.c_void_p, W.LPCWSTR, W.DWORD, W.DWORD)
@@ -90,6 +123,11 @@ MOUSE_BUTTON_MESSAGES = {
 MOUSE_FLAGS = {1: (2, 4), 2: (8, 16), 3: (32, 64), 4: (128, 256), 5: (128, 256)}
 MOD_FLAGS = {"Alt": 1, "Ctrl": 2, "Shift": 4, "Win": 8}
 KEY_COMMAND = 0x8001
+WM_INPUT = 0x00FF
+RID_INPUT = 0x10000003
+RIDEV_INPUTSINK = 0x0100
+RIDEV_REMOVE = 0x0001
+MOUSE_MOVE_ABSOLUTE = 0x0001
 
 
 def enable_dpi():
@@ -98,6 +136,11 @@ def enable_dpi():
 
 def mouse_packet(flags, data=0, x=0, y=0):
     return Input(0, Payload(mouse=MouseInput(x, y, data & 0xFFFFFFFF, flags, 0, 0)))
+
+
+def cursor_info():
+    info = CursorInfo(size=C.sizeof(CursorInfo))
+    return info if get_cursor_info(C.byref(info)) else None
 
 
 class DeadlineTimer:
@@ -156,8 +199,10 @@ class WindowsDevice:
             elif scan and vk not in (19, 44):
                 vk, flags = 0, flags | 8
             packets.append(Input(1, Payload(keyboard=KeyboardInput(vk, scan, flags, 0, 0))))
+        elif event.kind == "move_relative":
+            packets.append(mouse_packet(0x2001, x=event.dx, y=event.dy))  # MOVE | MOVE_NOCOALESCE
         else:
-            if position:
+            if position and event.has_position:
                 left, top, width, height = (metric(index) for index in (76, 77, 78, 79))
                 # Windows absolute coordinates refer to the full virtual desktop.
                 x = min(max(event.x - left, 0), max(0, width - 1))
@@ -187,6 +232,8 @@ class WindowsHooks:
         self.ready = ThreadEvent()
         self.pending = SimpleQueue()
         self.ident = None
+        self.raw_window = None
+        self.raw_enabled = False
         self.failure = None
         self.keys = {}
         self.registered = {}
@@ -220,6 +267,17 @@ class WindowsHooks:
             raise OSError("Could not update Windows hotkeys")
         if errors:
             raise ValueError(errors[0])
+
+    def set_raw_mouse(self, enabled):
+        if enabled == self.raw_enabled:
+            return
+        if enabled and not self.raw_window:
+            raise OSError("Windows Raw Input window is unavailable")
+        device = RawInputDevice(1, 2, RIDEV_INPUTSINK if enabled else RIDEV_REMOVE,
+                                self.raw_window if enabled else None)
+        if not register_raw(C.byref(device), 1, C.sizeof(device)):
+            raise C.WinError(C.get_last_error())
+        self.raw_enabled = enabled
 
     def _configure(self, keys, suspended):
         desired = set() if suspended else {key for key in keys if key[1] != 123}
@@ -255,6 +313,8 @@ class WindowsHooks:
             mouse = install_hook(14, mouse_fn, module_handle(None), 0)
             if not keyboard or not mouse:
                 raise C.WinError(C.get_last_error())
+            self.raw_window = create_window(0, "Static", None, 0, 0, 0, 0, 0,
+                                            W.HWND(-3), None, module_handle(None), None)
             self.ident = thread_id()
             self.ready.set()
             while get_message(C.byref(msg), None, 0, 0) > 0:
@@ -266,10 +326,28 @@ class WindowsHooks:
                         errors.append(str(exc))
                     finally:
                         completed.set()
+                elif self.raw_window and msg.hWnd == self.raw_window and msg.message == WM_INPUT:
+                    try:
+                        if self.raw_enabled and self.recorder.active:
+                            self._raw_mouse(msg.lParam)
+                    except Exception as exc:
+                        self.error(str(exc))
+                    finally:
+                        default_window(msg.hWnd, msg.message, msg.wParam, msg.lParam)
+                elif msg.hWnd:
+                    dispatch_message(C.byref(msg))
         except Exception as exc:
             self.failure = str(exc)
             self.error(self.failure)
         finally:
+            if self.raw_window:
+                try:
+                    self.set_raw_mouse(False)
+                except OSError as exc:
+                    self.error(str(exc))
+                finally:
+                    destroy_window(self.raw_window)
+                    self.raw_window = None
             for ident in self.registered.values():
                 unregister(None, ident)
             if keyboard:
@@ -340,15 +418,23 @@ class WindowsHooks:
         return next_hook(None, code, message, data)
 
     def _mouse(self, code, message, data):
-        enabled = self.recorder.moves if message == 0x200 else self.recorder.mouse
+        moving = message == 0x200
+        enabled = self.recorder.moves if moving else self.recorder.mouse
         if code >= 0 and self.recorder.active and enabled:
             try:
                 raw = C.cast(data, C.POINTER(MOUSE)).contents
                 if not raw.flags & 1:
+                    game_mode = self.recorder.raw_mouse
+                    info = cursor_info() if game_mode else None
+                    relative = game_mode and (info is None or not info.visible)
+                    if moving and relative:
+                        return next_hook(None, code, message, data)
                     now = perf_counter_ns()
                     blocked = self._excluded(foreground(), now) or self._excluded(window_at(raw.point), now)
                     kwargs = {"x": raw.point.x, "y": raw.point.y}
-                    if message == 0x200:
+                    if relative:
+                        kwargs["at_cursor"] = True
+                    if moving:
                         kind = "move"
                     elif message in MOUSE_BUTTON_MESSAGES:
                         kind, kwargs["code"] = MOUSE_BUTTON_MESSAGES[message]
@@ -364,3 +450,29 @@ class WindowsHooks:
             except Exception as exc:
                 self.error(str(exc))
         return next_hook(None, code, message, data)
+
+    def _raw_mouse(self, handle):
+        if not self.recorder.moves:
+            return
+        packet = RawMouseInput()
+        size = W.UINT(C.sizeof(packet))
+        if get_raw(handle, RID_INPUT, C.byref(packet), C.byref(size), C.sizeof(RawInputHeader)) != C.sizeof(packet):
+            return
+        # Mouse input injected with SendInput has no device handle.
+        if packet.header.type != 0 or not packet.header.device:
+            return
+        raw = packet.mouse
+        if raw.flags & MOUSE_MOVE_ABSOLUTE or not (raw.dx or raw.dy):
+            return
+        info = cursor_info()
+        if info is not None:
+            if info.visible:
+                return
+            point = info.point
+        else:
+            point = W.POINT()
+            if not get_cursor(C.byref(point)):
+                return
+        now = perf_counter_ns()
+        blocked = self._excluded(foreground(), now) or self._excluded(window_at(point), now)
+        self.recorder.capture(now, "move_relative", blocked, dx=raw.dx, dy=raw.dy, x=point.x, y=point.y)

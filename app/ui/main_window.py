@@ -1047,7 +1047,7 @@ class MainWindow(QMainWindow):
         if not self.runtime.recorder.thread or self._record_dialog:
             return
         self._record_dialog = True
-        self.runtime.recorder.stop_now()
+        self.runtime.stop_recording()
 
         def run():
             try:

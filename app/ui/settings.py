@@ -77,6 +77,8 @@ class SettingsPage(QWidget):
         for key, names in (
             ("keyboard", ("Keyboard", "Клавиатура")), ("mouse", ("Mouse buttons and wheel", "Кнопки и колесо мыши")),
             ("moves", ("Cursor trajectory", "Траектория курсора")),
+            ("raw_mouse", ("Relative mouse input for games (Raw Input)",
+                           "Относительные движения мыши для игр (Raw Input)")),
         ):
             self.check(recording, values, key, tr(*names))
         interval = QSpinBox()
@@ -85,7 +87,7 @@ class SettingsPage(QWidget):
         interval.setSuffix(tr(" ms", " мс"))
         interval.setValue(values["mouse_interval"])
         self.fields["mouse_interval"] = interval
-        recording.addRow(tr("Cursor sampling interval", "Интервал замеров курсора"), interval)
+        recording.addRow(tr("Mouse sampling interval", "Интервал замеров движения мыши"), interval)
         exclusions = QLineEdit(values["exclusions"])
         exclusions.setPlaceholderText("example.exe; example2.exe")
         self.fields["exclusions"] = exclusions

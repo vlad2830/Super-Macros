@@ -17,7 +17,7 @@ def encode_events(events):
         raise ValueError("Event timestamps must be in ascending order")
     return json.dumps(
         [[e.t_ns, e.kind, e.code, e.scan, e.extended, e.x, e.y, e.dx, e.dy]
-         + ([e.text] if e.kind == "text" else []) for e in events],
+         + ([e.text, True] if e.at_cursor else [e.text] if e.kind == "text" else []) for e in events],
         separators=(",", ":"),
     )
 
